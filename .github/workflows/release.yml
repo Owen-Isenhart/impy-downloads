@@ -1,0 +1,119 @@
+name: Release
+# Started by hand only. Builds impy from its private repository and makes a
+# draft release here; look at it, then publish it. Runs here because public
+# repositories have free minutes. Everybody can read the logs, so what the
+# compilers print stays out of them.
+#
+# Needs the secrets IMPY_SOURCE_TOKEN (may only read the code of impy),
+# TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, and the
+# public half of that key in update-key.pub. See app/README.md of impy.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of impy
+        default: work
+      mac:
+        description: Also for macOS
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: release
+env:
+  GH_REPO: ${{ github.repository }}
+  IMPY_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      # All systems build the same commit.
+      - id: find
+        env:
+          GH_TOKEN: ${{ secrets.IMPY_SOURCE_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: echo "commit=$(gh api "repos/Owen-Isenhart/impy/commits/$REF" --jq .sha)" >> "$GITHUB_OUTPUT"
+  build:
+    needs: source
+    strategy:
+      matrix:
+        # The oldest Ubuntu there is, so that the app also runs on older systems.
+        system: ${{ fromJSON(inputs.mac && '["ubuntu-22.04", "windows-2025", "macos-15"]' || '["ubuntu-22.04", "windows-2025"]') }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: impy/app
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Owen-Isenhart/impy
+          ref: ${{ needs.source.outputs.commit }}
+          token: ${{ secrets.IMPY_SOURCE_TOKEN }}
+          path: impy
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev rpm
+      - if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: npm ci
+      - name: Build the installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TARGET: ${{ runner.os == 'macOS' && 'universal-apple-darwin' || '' }}
+        run: |
+          # Copies without it could never update themselves.
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "The secret TAURI_SIGNING_PRIVATE_KEY is missing."; exit 1; }
+          IMPY_UPDATE_KEY="$(cat ../../update-key.pub)"
+          export IMPY_UPDATE_KEY
+          node scripts/release.mjs > release.json
+          npx tauri build --config release.json ${TARGET:+--target "$TARGET"} > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -aE '^ *(error(\[E[0-9]+\])?:|failed|Error )' "$RUNNER_TEMP/build.log" | head -20
+            exit 1
+          }
+      - name: Add them to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(node -p 'require("./src-tauri/tauri.conf.json").version')"
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2> /dev/null)" = false ]; then
+            echo "$tag is published already. Give impy a new version first."
+            exit 1
+          fi
+          gh release view "$tag" > /dev/null 2>&1 ||
+            gh release create "$tag" --draft --title "impy ${tag#v}" --notes "" ||
+            sleep 10 # another system was first
+          find src-tauri/target -path '*/release/bundle/*' -type f \( -name '*.deb' -o -name '*.rpm' \
+            -o -name '*.AppImage' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*-setup.exe' -o -name '*.sig' \) \
+            -exec gh release upload "$tag" --clobber {} +
+  updates:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Owen-Isenhart/impy
+          ref: ${{ needs.source.outputs.commit }}
+          token: ${{ secrets.IMPY_SOURCE_TOKEN }}
+          persist-credentials: false
+      - name: Write what installed copies look at
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(node -p 'require("./app/src-tauri/tauri.conf.json").version')"
+          mkdir files
+          gh release download "$tag" --dir files --pattern '*.sig'
+          node app/scripts/latest.mjs files "${tag#v}" > latest.json
+          gh release upload "$tag" --clobber latest.json
